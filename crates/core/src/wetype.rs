@@ -9,11 +9,19 @@ use md5::Md5;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Message;
 
 const PACKETS_PER_REQUEST: usize = 6;
+/// 没有保活时空闲超过这个时长，连接大概率已被服务端关掉；预热时主动换新，避免首包失败再重连
+const STALE_IDLE_MS: u64 = 45_000;
+/// 最后一次使用后继续保活热连接的时间；持续使用会不断顺延
+const HOT_IDLE_MS: u64 = 60 * 60_000;
+/// 保活心跳间隔
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(25);
 const HOST: &str = "wetype.weixin.qq.com";
 const SIGN_KEY: &str = "zN7rB3bL4pO8jW1o";
 const BOOT_KEY: &[u8] = b"D4Y5U3Y2M0C0T7N4P1P7O2N6E1I2Y1U6";
@@ -29,7 +37,11 @@ const CMD_VOICE: u64 = 4548;
 /// 微信输入法云端识别（伪装 Mac 客户端）：protobuf 包 HTTP over WSS + snappy + AES-256-ECB + secp128r1 ECDH
 #[derive(Default)]
 pub struct WeTypeEngine {
-    client: Mutex<Option<Client>>,
+    client: Arc<Mutex<Option<Client>>>,
+    /// 上次真正收发语音的时间（epoch 毫秒）；保活任务据此判断是否还在常用期
+    last_used: Arc<AtomicU64>,
+    /// 保活任务是否在跑，避免重复 spawn
+    keepalive: Arc<AtomicBool>,
 }
 
 impl WeTypeEngine {
@@ -39,6 +51,42 @@ impl WeTypeEngine {
             return Ok((c, true));
         }
         Ok((Client::open().await?, false))
+    }
+
+    fn idle_ms(&self) -> u64 {
+        now_ms().saturating_sub(self.last_used.load(Ordering::Relaxed))
+    }
+
+    fn touch(&self) {
+        self.last_used.store(now_ms(), Ordering::Relaxed);
+    }
+
+    /// 常用期保活：每次使用后顺延热连接窗口，期间的定时心跳让服务端别把会话关掉。
+    /// 一段时间不再使用就停掉保活并丢弃连接，不白占资源。
+    fn keep_alive(&self) {
+        if self.keepalive.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let client = self.client.clone();
+        let last_used = self.last_used.clone();
+        let running = self.keepalive.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(HEARTBEAT_EVERY).await;
+                let idle = now_ms().saturating_sub(last_used.load(Ordering::Relaxed));
+                let mut slot = client.lock().await;
+                if idle > HOT_IDLE_MS {
+                    *slot = None;
+                    running.store(false, Ordering::Release);
+                    return;
+                }
+                if let Some(c) = slot.as_mut().filter(|c| !c.dead) {
+                    if c.heartbeat().await.is_err() {
+                        c.dead = true;
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -94,14 +142,21 @@ impl Upload<'_> {
 #[async_trait::async_trait]
 impl Engine for WeTypeEngine {
     async fn prewarm(&self) {
+        // 空闲太久说明期间没有保活，连接多半已被服务端关掉；主动换新，省掉首包失败再重连的等待
+        let stale = self.idle_ms() > STALE_IDLE_MS;
         let mut slot = self.client.lock().await;
-        if slot.as_ref().map_or(true, |c| c.dead) {
+        if stale || slot.as_ref().map_or(true, |c| c.dead) {
             *slot = Client::open().await.ok();
+            if slot.is_some() {
+                self.touch();
+            }
         }
+        drop(slot);
+        self.keep_alive();
     }
 
     async fn run(&self, audio: Audio, partial: Partial) -> Result<String> {
-        let mut audio = crate::audio::lead(audio);
+        let mut audio = crate::audio::lead_now(audio);
         let (c, reused) = self.take().await?;
         let mut up = Upload {
             c, reused,
@@ -119,16 +174,20 @@ impl Engine for WeTypeEngine {
             }
         }
         up.upload(&packets, true).await?;
-        // 松手后以空包轮询整理过的定稿，实测首轮即返回
-        for _ in 0..8 {
+        // 松手后以空包轮询整理过的定稿，实测首轮即返回；先问再等，省掉一次 250ms
+        for i in 0..8 {
             if !up.polished.is_empty() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
             up.send(None, 0, true).await?;
+            if i + 1 < 8 && up.polished.is_empty() {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
         }
         let text = if up.polished.is_empty() { std::mem::take(&mut up.text) } else { std::mem::take(&mut up.polished) };
         *self.client.lock().await = Some(up.c);
+        self.touch();
+        self.keep_alive();
         Ok(text)
     }
 }
@@ -265,6 +324,12 @@ impl Client {
         let top = pb::parse(&plain)?;
         let f = pb::parse(top.bytes(1).unwrap_or(&plain))?;
         Ok((f.string(4).unwrap_or_default(), f.string(14).unwrap_or_default()))
+    }
+
+    /// 空闲保活：复用握手时的 notify 请求，让服务端会话别过期
+    async fn heartbeat(&mut self) -> Result<()> {
+        let body = aes_enc(self.key()?, &[]);
+        self.roundtrip("/api_v2", body, CMD_NOTIFY, "1", "").await.map(|_| ())
     }
 
     async fn request(&mut self, path: &str, body: Vec<u8>, cmd: u64, token: &str) -> Result<Vec<u8>> {

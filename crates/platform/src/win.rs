@@ -3,7 +3,7 @@ use crate::{HookFn, KeyEvent, KeyKind, MicStatus, Rect, ALT, CTRL, META, MOUSE_B
 use std::sync::Mutex;
 use std::time::Duration;
 use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eMultimedia, eRender, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator};
@@ -21,7 +21,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetParent,
-    GetWindowThreadProcessId,
+    GetWindowRect, GetWindowThreadProcessId,
     SetForegroundWindow, SetWindowsHookExW, TranslateMessage, GUITHREADINFO, HC_ACTION, KBDLLHOOKSTRUCT, MSG,
     MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_SYSKEYDOWN,
     WM_XBUTTONDOWN, WM_XBUTTONUP,
@@ -219,6 +219,26 @@ pub fn caret() -> Option<Rect> {
     }
 }
 
+/// 前台窗口的屏幕坐标（物理像素），用于让浮层跟随焦点窗口所在屏幕
+pub fn focus_rect() -> Option<Rect> {
+    unsafe {
+        let h = GetForegroundWindow();
+        if h.is_invalid() {
+            return None;
+        }
+        let mut r = RECT::default();
+        GetWindowRect(h, &mut r).ok()?;
+        let (w, height) = ((r.right - r.left) as f64, (r.bottom - r.top) as f64);
+        (w > 0.0 && height > 0.0).then_some(Rect {
+            x: r.left as f64,
+            y: r.top as f64,
+            w,
+            h: height,
+            physical: true,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct FrontApp(isize);
 
@@ -274,6 +294,14 @@ fn class_name(h: HWND) -> String {
 }
 
 /// 只写剪贴板，不发 Ctrl+V，也不恢复原内容：焦点没有输入框时把文字留在这里
+/// Windows 的粘贴在本函数内同步备份（arboard），无需预抓
+pub fn snapshot_clipboard() {}
+
+/// Windows 暂无 AX 直写路径，统一走剪贴板粘贴
+pub fn insert_text(_text: &str) -> bool {
+    false
+}
+
 pub fn copy(text: &str) {
     if let Ok(mut cb) = arboard::Clipboard::new() {
         let _ = cb.set_text(text);

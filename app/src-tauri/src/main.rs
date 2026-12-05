@@ -340,7 +340,9 @@ fn main() {
             if first_run || !perm::accessibility(false) {
                 ui::show_settings(&handle);
             }
-            update::schedule(&handle);
+            // 本地补丁版关闭自动更新检查：启动后/每 12 小时的静默检查会弹「新版本可用」，
+            // 而安装会覆盖本地修改。手动检查（设置页按钮）仍然可用。
+            // update::schedule(&handle);
             Ok(())
         })
         .on_window_event(|w, e| {

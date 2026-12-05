@@ -54,6 +54,7 @@ extern "C" {
     fn AXUIElementCopyAttributeValue(el: Ref, attr: CFStringRef, out: *mut Ref) -> i32;
     fn AXUIElementCopyParameterizedAttributeValue(el: Ref, attr: CFStringRef, param: Ref, out: *mut Ref) -> i32;
     fn AXUIElementSetMessagingTimeout(el: Ref, t: f32) -> i32;
+    fn AXUIElementSetAttributeValue(el: Ref, attr: CFStringRef, value: Ref) -> i32;
     fn AXUIElementCreateApplication(pid: i32) -> Ref;
     fn AXValueCreate(kind: u32, value: *const c_void) -> Ref;
     fn AXValueGetValue(v: Ref, kind: u32, out: *mut c_void) -> bool;
@@ -233,43 +234,97 @@ pub fn paste(text: &str) {
     objc2::rc::autoreleasepool(|_| paste_inner(text));
 }
 
-fn paste_inner(text: &str) {
+/// 按键时后台抓好的剪贴板备份（changeCount, 原始 NSArray 指针）。
+/// 上屏时若剪贴板没变就直接用这份，粘贴路径上不再同步拷贝大剪贴板。
+static SNAPSHOT: Mutex<Option<(isize, SendPtr)>> = Mutex::new(None);
+
+/// 在后台记下当前剪贴板（保留所有类型），供紧随其后的粘贴恢复。
+/// 内容没变时直接复用上次快照，不重复抓取。
+pub fn snapshot_clipboard() {
+    use objc2_app_kit::NSPasteboard;
+    let current = NSPasteboard::generalPasteboard().changeCount();
+    if SNAPSHOT.lock().unwrap().as_ref().map_or(false, |(c, _)| *c == current) {
+        return;
+    }
+    std::thread::spawn(move || {
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let pb = NSPasteboard::generalPasteboard();
+            // 抓取期间剪贴板又变了就作罢，交给粘贴时同步兜底
+            if pb.changeCount() != current {
+                return;
+            }
+            let Some(snapshot) = copy_pasteboard(&pb) else { return };
+            let mut cache = SNAPSHOT.lock().unwrap();
+            if let Some((_, old)) = cache.replace((current, snapshot)) {
+                drop_snapshot(old);
+            }
+        });
+    });
+}
+
+/// 同步拷贝剪贴板的全部条目；为空或不可读时返回 None
+unsafe fn copy_pasteboard(pb: &objc2_app_kit::NSPasteboard) -> Option<SendPtr> {
     use objc2::runtime::ProtocolObject;
-    use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting};
-    use objc2_foundation::{NSArray, NSString};
+    use objc2_app_kit::{NSPasteboardItem, NSPasteboardWriting};
+    use objc2_foundation::NSArray;
+    let items: Vec<_> = pb
+        .pasteboardItems()?
+        .iter()
+        .map(|item| {
+            let copy = NSPasteboardItem::new();
+            for t in item.types().iter() {
+                if let Some(d) = item.dataForType(&t) {
+                    copy.setData_forType(&d, &t);
+                }
+            }
+            copy
+        })
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    let objs: Vec<_> = items.into_iter().map(ProtocolObject::<dyn NSPasteboardWriting>::from_retained).collect();
+    let arr = NSArray::from_retained_slice(&objs);
+    Some(SendPtr(objc2::rc::Retained::into_raw(arr) as *mut c_void))
+}
+
+unsafe fn drop_snapshot(p: SendPtr) {
+    use objc2::runtime::ProtocolObject;
+    use objc2_app_kit::NSPasteboardWriting;
+    use objc2_foundation::NSArray;
+    let arr: objc2::rc::Retained<NSArray<ProtocolObject<dyn NSPasteboardWriting>>> =
+        objc2::rc::Retained::from_raw(p.0 as *mut _).unwrap();
+    drop(arr);
+}
+
+fn paste_inner(text: &str) {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+    use objc2_foundation::NSString;
     unsafe {
         let pb = NSPasteboard::generalPasteboard();
-        let saved: Vec<_> = pb
-            .pasteboardItems()
-            .map(|items| {
-                items
-                    .iter()
-                    .map(|item| {
-                        let copy = NSPasteboardItem::new();
-                        for t in item.types().iter() {
-                            if let Some(d) = item.dataForType(&t) {
-                                copy.setData_forType(&d, &t);
-                            }
-                        }
-                        copy
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let current = pb.changeCount();
+        // 优先用按键时后台抓好的快照；期间剪贴板被改过就当场同步备份
+        let saved = match SNAPSHOT.lock().unwrap().take() {
+            Some((c, p)) if c == current => Some(p),
+            Some((_, p)) => {
+                drop_snapshot(p);
+                None
+            }
+            None => None,
+        };
+        let saved = saved.or_else(|| copy_pasteboard(&pb));
         pb.clearContents();
         pb.setString_forType(&NSString::from_str(text), NSPasteboardTypeString);
         let change = pb.changeCount();
         post_key(CGEventSourceCreate(0), 9, F_CMD, None);
-        if saved.is_empty() {
-            return;
-        }
-        let objs: Vec<_> = saved.into_iter().map(ProtocolObject::<dyn NSPasteboardWriting>::from_retained).collect();
-        let arr = NSArray::from_retained_slice(&objs);
-        let restore = SendPtr(objc2::rc::Retained::into_raw(arr) as *mut c_void);
+        let Some(restore) = saved else { return };
         std::thread::spawn(move || {
             let restore = restore;
             std::thread::sleep(Duration::from_millis(500));
             objc2::rc::autoreleasepool(|_| {
+                use objc2::runtime::ProtocolObject;
+                use objc2_app_kit::{NSPasteboard, NSPasteboardWriting};
+                use objc2_foundation::NSArray;
                 let arr: objc2::rc::Retained<NSArray<ProtocolObject<dyn NSPasteboardWriting>>> =
                     objc2::rc::Retained::from_raw(restore.0 as *mut _).unwrap();
                 let pb = NSPasteboard::generalPasteboard();
@@ -346,6 +401,25 @@ pub fn caret() -> Option<Rect> {
     }
 }
 
+/// 前台应用焦点窗口的屏幕坐标，原点左上，单位逻辑点。
+/// 浮层用它跟随「正在输入的那个窗口」所在屏幕，而不是鼠标指针所在屏幕。
+pub fn focus_rect() -> Option<Rect> {
+    objc2::rc::autoreleasepool(|_| -> Option<Rect> {
+        unsafe {
+            let app = CFType::wrap_under_create_rule(AXUIElementCreateApplication(front_app()?.0) as Ref as _);
+            AXUIElementSetMessagingTimeout(app.as_CFTypeRef() as Ref, 0.3);
+            let app = app.as_CFTypeRef() as Ref;
+            // 有些应用没有 AXFocusedWindow，退回主窗口
+            let win = ax_attr(app, "AXFocusedWindow").or_else(|| ax_attr(app, "AXMainWindow"))?;
+            let win = win.as_CFTypeRef() as Ref;
+            let pos = ax_rect(ax_attr(win, "AXPosition")?.as_CFTypeRef() as Ref, 1)?;
+            let size = ax_rect(ax_attr(win, "AXSize")?.as_CFTypeRef() as Ref, 2)?;
+            (size.w > 0.0 && size.h > 0.0)
+                .then_some(Rect { x: pos.x, y: pos.y, w: size.w, h: size.h, physical: false })
+        }
+    })
+}
+
 /// 焦点元素是否接受文本输入：按 AXRole 判断，可输入角色为真，明确不收文本的控件为假，
 /// 取不到焦点或角色未知时按可输入处理——宁可照常粘贴，也不要在拿不准的应用里吞掉文字。
 pub fn has_text_target() -> bool {
@@ -365,6 +439,44 @@ pub fn has_text_target() -> bool {
 
 fn ax_string(el: Ref, name: &str) -> Option<String> {
     let v = ax_attr(el, name)?;
+    unsafe { Some(CFString::wrap_under_get_rule(v.as_CFTypeRef() as CFStringRef).to_string()) }
+}
+
+/// 直接把文字写进焦点文本框（AXSelectedText），完全不碰剪贴板。
+/// 只有确认写入生效才返回 true；false 表示没写或确定没写进去，调用方退回粘贴。
+pub fn insert_text(text: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let Some(el) = focused_element() else { return false };
+        let el = el.as_CFTypeRef() as Ref;
+        let Some(role) = ax_string(el, "AXRole") else { return false };
+        if !matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXWebArea") {
+            return false;
+        }
+        // 读不到 AXValue 就无法确认是否生效，宁可走兼容性最好的粘贴
+        let Some(before) = ax_value(el) else { return false };
+        let attr = CFString::new("AXSelectedText");
+        let value = CFString::new(text);
+        if AXUIElementSetAttributeValue(el, attr.as_concrete_TypeRef(), value.as_concrete_TypeRef() as Ref) != 0 {
+            return false;
+        }
+        match ax_value(el) {
+            // 值变了说明写入生效
+            Some(after) => after != before,
+            // 写入后读不回来：已返回成功就不再粘贴，避免重复上屏
+            None => true,
+        }
+    })
+}
+
+/// AXValue 只在确实是字符串时读取，数字等类型当作不可用
+fn ax_value(el: Ref) -> Option<String> {
+    let v = ax_attr(el, "AXValue")?;
+    if !v.instance_of::<CFString>() {
+        return None;
+    }
     unsafe { Some(CFString::wrap_under_get_rule(v.as_CFTypeRef() as CFStringRef).to_string()) }
 }
 

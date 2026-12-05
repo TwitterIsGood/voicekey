@@ -81,6 +81,25 @@ fn cursor_area<R: Runtime>(app: &AppHandle<R>) -> Option<Area> {
     Some(work_area(&m))
 }
 
+/// 矩形中心落在哪块屏幕。`Rect` 与 `Area` 用同一坐标空间：macOS 逻辑点、Windows 物理像素。
+fn area_for_rect<R: Runtime>(app: &AppHandle<R>, r: voicekey_platform::Rect) -> Option<Area> {
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    app.available_monitors().ok()?.iter().find_map(|m| {
+        let k = if cfg!(target_os = "macos") { m.scale_factor() } else { 1.0 };
+        let (bx, by) = (m.position().x as f64 / k, m.position().y as f64 / k);
+        let (bw, bh) = (m.size().width as f64 / k, m.size().height as f64 / k);
+        (cx >= bx && cx < bx + bw && cy >= by && cy < by + bh).then(|| work_area(m))
+    })
+}
+
+/// 浮层跟随前台应用焦点窗口所在屏幕，而不是鼠标所在屏幕；
+/// 取不到焦点窗口（如桌面、无辅助功能权限）时才退回鼠标位置。
+fn target_area<R: Runtime>(app: &AppHandle<R>) -> Option<Area> {
+    voicekey_platform::focus_rect()
+        .and_then(|r| area_for_rect(app, r))
+        .or_else(|| cursor_area(app))
+}
+
 fn overlay<R: Runtime>(app: &AppHandle<R>, label: &str, w: f64, h: f64) -> tauri::Result<WebviewWindow<R>> {
     WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into()))
         .initialization_script(format!("window.__VK_VIEW = {label:?};"))
@@ -163,7 +182,7 @@ pub fn hud<R: Runtime>(app: &AppHandle<R>, state: &str, text: &str, ch: Channel)
     let _ = app.emit_to("hud", "hud", json!({ "state": state, "text": text, "channel": ch }));
     let Some(w) = app.get_webview_window("hud") else { return };
     if !w.is_visible().unwrap_or(false) {
-        if let Some(a) = cursor_area(app) {
+        if let Some(a) = target_area(app) {
             let (ww, hh) = (units(&a, HUD_W), units(&a, HUD_H));
             set_client(&w, &a, HUD_W, HUD_H);
             set_pos(&w, a.x + (a.w - ww) / 2.0, a.y + a.h - hh - units(&a, 24.0));
@@ -241,7 +260,7 @@ pub fn pick_show<R: Runtime>(app: &AppHandle<R>, caret: Option<voicekey_platform
     let Some(w) = app.get_webview_window("pick") else { return };
     let (caret, area) = match caret.and_then(|r| caret_in_space(app, r)) {
         Some((c, a)) => (Some(c), a),
-        None => match cursor_area(app) {
+        None => match target_area(app) {
             Some(a) => (None, a),
             None => return,
         },

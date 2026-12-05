@@ -65,6 +65,25 @@ pub fn lead(mut audio: Audio) -> Lead {
     Lead { rx }
 }
 
+/// 同 lead，但不做实时节流：前导静音立即送上游，之后的音频有多少发多少。
+/// 音频内容和顺序与 lead 完全一致，只是不再让 200ms 前导把松手时的尾巴拖后。
+pub fn lead_now(mut audio: Audio) -> Lead {
+    let (tx, rx) = mpsc::channel(1);
+    tokio::spawn(async move {
+        for _ in 0..LEAD {
+            if tx.send(vec![0; FRAME]).await.is_err() {
+                return;
+            }
+        }
+        while let Some(frame) = audio.recv().await {
+            if tx.send(frame).await.is_err() {
+                return;
+            }
+        }
+    });
+    Lead { rx }
+}
+
 async fn emit(tx: &mpsc::Sender<Vec<i16>>, frame: Vec<i16>, next: &mut tokio::time::Instant) -> bool {
     let now = tokio::time::Instant::now();
     if *next > now {

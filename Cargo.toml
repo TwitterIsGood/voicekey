@@ -11,6 +11,11 @@ lto = true
 codegen-units = 1
 strip = true
 
+# macOS 27 dyld 拒绝 rustc strip 过的 proc-macro dylib（mis-aligned LINKEDIT string pool）。
+# 宿主侧产物不随包发布，保持不 strip 即可；否则 release 构建会报 E0463 "can't find crate"。
+[profile.release.build-override]
+strip = "none"
+
 # 离线推理在 debug 构建下也需要优化，否则开发联调时慢到不可用
 [profile.dev.package.voicekey-wtlocal]
 opt-level = 3

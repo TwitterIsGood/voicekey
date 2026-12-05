@@ -313,6 +313,11 @@ fn deliver_text(app: &AppHandle, text: &str, ch: Channel) -> bool {
         return false;
     }
     let ok = allow_text_input(pf::has_text_target(), pf::secure_input());
+    if ok && pf::insert_text(text) {
+        // AX 直写成功：不碰剪贴板，也没有粘贴的往返
+        crate::history::record(app, text, ch, true);
+        return true;
+    }
     if ok {
         pf::paste(text);
     } else {
@@ -560,6 +565,8 @@ impl Ctl {
         if self.primed.is_some() || self.recording {
             return;
         }
+        // 趁用户说话在后台备份剪贴板，上屏时不再同步拷贝
+        pf::snapshot_clipboard();
         self.meter = None;
         let tx = self.tx.clone();
         let mic = self.settings().mic;
@@ -681,6 +688,7 @@ impl Ctl {
             return;
         }
         let s = self.settings();
+        pf::snapshot_clipboard();
         if s.channel == Channel::All {
             return self.begin_multi(Mode::Pick, s.multi, auto_stop);
         }
